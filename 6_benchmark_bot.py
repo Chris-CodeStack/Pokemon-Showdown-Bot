@@ -4,13 +4,14 @@ import numpy as np
 from poke_env import AccountConfiguration
 from poke_env.player import DoubleBattleOrder, Player, RandomPlayer
 from bot import VGCBehaviorCloningBot
+from slot_ppo_bot import SlotPPOBot
 
 BATTLE_FORMAT = "gen9randomdoublesbattle"
-NUM_BATTLES = 20
+NUM_BATTLES = 50
 
 
 class GreedyDoublesBot(Player):
-    """Simple heuristic baseline: picks the highest base-power legal move per slot."""
+    'Simple heuristic baseline: picks the highest base-power legal move per slot.'
 
     def choose_move(self, battle):
         orders = [None, None]
@@ -64,11 +65,11 @@ async def run_matchup(bot, opponent, label, n_battles):
 async def main():
     tag = str(int(time.time()))[-4:]
 
-    bc_bot = VGCBehaviorCloningBot(
-        model_path="vgc_bc_model.pt",
-        vocab_path="data/vocab.json",
+    bc_bot = SlotPPOBot(
+        model_path="vgc_slot_ppo_model.pt",
+        sample=False,
         battle_format=BATTLE_FORMAT,
-        account_configuration=AccountConfiguration(f"BCBot_{tag}", None),
+        account_configuration=AccountConfiguration(f"SlotPPO_{tag}", None),
     )
     random_bot = RandomPlayer(
         battle_format=BATTLE_FORMAT,

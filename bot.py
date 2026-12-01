@@ -1,10 +1,41 @@
+import os
 import json
 import torch
 import torch.nn as nn
 from poke_env.player import DoubleBattleOrder, Player
+from poke_env.data import GenData
+
+GEN_DATA = GenData.from_gen(9)
 
 def normalize_key(name):
     return "".join(ch.lower() for ch in name if ch.isalnum())
+
+def get_species_types(mon):
+    if mon is None:
+        return []
+    key = normalize_key(mon.species)
+    entry = GEN_DATA.pokedex.get(key)
+    if not entry:
+        return []
+    return [t.upper() for t in entry.get("types", [])]
+
+
+def best_stab_multiplier(attacker_mon, defender_mon):
+    atk_types = get_species_types(attacker_mon)
+    def_types = get_species_types(defender_mon)
+    if not atk_types or not def_types:
+        return 1.0 / 4.0
+
+    best_mult = 0.0
+    for atk_t in atk_types:
+        chart_row = GEN_DATA.type_chart.get(atk_t, {})
+        mult = 1.0
+        for def_t in def_types:
+            mult *= chart_row.get(def_t, 1.0)
+        if mult > best_mult:
+            best_mult = mult
+
+    return min(best_mult, 4.0) / 4.0
 
 class VGCBehaviorCloningNet(nn.Module):
     def __init__(self, state_dim, num_actions):
@@ -29,7 +60,15 @@ class VGCBehaviorCloningNet(nn.Module):
 
 
 class VGCBehaviorCloningBot(Player):
-    def __init__(self, model_path="vgc_bc_model.pt", vocab_path="data/vocab.json", temperature=1.5, **kwargs):
+    def __init__(
+        self,
+        model_path="vgc_bc_model.pt",
+        vocab_path="data/vocab.json",
+        calibration_path="data/calibration_config.json",
+        temperature=None,
+        sample=True,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         with open(vocab_path, "r", encoding="utf-8") as f:
             vocab = json.load(f)
@@ -38,7 +77,16 @@ class VGCBehaviorCloningBot(Player):
         self.mon_to_id = vocab["mon_to_id"]
         self.state_dim = vocab["state_dim"]
         self.num_actions = vocab["num_actions"]
-        self.temperature = temperature
+        self.sample = sample
+
+        # Load learned temperature unless explicitly overridden
+        if temperature is not None:
+            self.temperature = float(temperature)
+        elif os.path.exists(calibration_path):
+            with open(calibration_path, "r", encoding="utf-8") as f:
+                self.temperature = float(json.load(f).get("temperature", 1.0))
+        else:
+            self.temperature = 1.0
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model = VGCBehaviorCloningNet(self.state_dim, self.num_actions).to(self.device)
@@ -52,14 +100,13 @@ class VGCBehaviorCloningBot(Player):
             return vec
         idx = self.mon_to_id.get(normalize_key(mon.species), len(self.mon_to_id))
         vec[idx] = 1.0
-        return vec
+        return vec        
 
     def _encode_state(self, battle, slot_idx):
         # Active slots: [my_left, my_right, opp_left, opp_right]
         my_active = list(battle.active_pokemon)
         opp_active = list(battle.opponent_active_pokemon)
 
-        # Pad to 2 slots if needed
         while len(my_active) < 2:
             my_active.append(None)
         while len(opp_active) < 2:
@@ -79,6 +126,15 @@ class VGCBehaviorCloningBot(Player):
         feat = my_hps + opp_hps + [turn_feat, min(my_alive, 1.0), opp_alive, actor_is_left]
         for mon in my_active[:2] + opp_active[:2]:
             feat.extend(self._encode_species(mon))
+        actor_mon = my_active[slot_idx]
+        opp_left_mon = opp_active[0]
+        opp_right_mon = opp_active[1]
+        feat.extend([
+            best_stab_multiplier(actor_mon, opp_left_mon),
+            best_stab_multiplier(actor_mon, opp_right_mon),
+            best_stab_multiplier(opp_left_mon, actor_mon),
+            best_stab_multiplier(opp_right_mon, actor_mon),
+        ])
 
         return torch.tensor([feat], dtype=torch.float32, device=self.device)
 
@@ -102,13 +158,52 @@ class VGCBehaviorCloningBot(Player):
                 masked_logits[action_id] = logits[action_id]
                 id_to_legal_move[action_id] = move
 
-        if not id_to_legal_move:
-            # Fallback if none of the legal moves are in the top-50 vocabulary
-            return available_moves[0]
+        # Avoid the single-move / status-only masking trap in Random Doubles
+        has_vocab_attack = any(m.base_power > 0 for m in id_to_legal_move.values())
+        if len(id_to_legal_move) <= 1 or not has_vocab_attack:
+            return max(available_moves, key=lambda m: m.base_power)
 
-        best_action_id = int(torch.argmax(masked_logits).item())
-        return id_to_legal_move[best_action_id]
+        if self.sample:
+            probs = torch.softmax(masked_logits, dim=0)
+            chosen_action_id = int(torch.multinomial(probs, num_samples=1).item())
+        else:
+            chosen_action_id = int(torch.argmax(masked_logits).item())
 
+        return id_to_legal_move[chosen_action_id]
+
+    def _pick_best_target(self, battle, chosen_move, mon):
+        targets = battle.get_possible_showdown_targets(chosen_move, mon)
+        if not targets:
+            return 0
+
+        foe_targets = [t for t in targets if t > 0]
+        if not foe_targets:
+            return targets[0]
+        if len(foe_targets) == 1:
+            return foe_targets[0]
+
+        opp_active = list(battle.opponent_active_pokemon)
+        move_type = chosen_move.type.name.upper() if chosen_move.type else None
+        chart_row = GEN_DATA.type_chart.get(move_type, {}) if move_type else {}
+
+        def target_score(t):
+            opp_idx = t - 1  # Showdown foe targets are 1-indexed (1=left, 2=right)
+            if opp_idx >= len(opp_active):
+                return (-1.0, 0.0)
+            target_mon = opp_active[opp_idx]
+            if target_mon is None or target_mon.fainted:
+                return (-1.0, 0.0)
+
+            mult = 1.0
+            if chosen_move.base_power > 0 and chart_row:
+                for def_t in get_species_types(target_mon):
+                    mult *= chart_row.get(def_t, 1.0)
+
+            # Primary: highest type multiplier; Tie-breaker: lowest remaining HP
+            return (mult, -target_mon.current_hp_fraction)
+
+        return max(foe_targets, key=target_score)
+    
     def choose_move(self, battle):
         orders = [None, None]
         used_switches = set()
@@ -127,12 +222,8 @@ class VGCBehaviorCloningBot(Player):
             chosen_move = self._pick_masked_move(battle, slot_idx)
             mon = battle.active_pokemon[slot_idx]
             if chosen_move is not None and mon is not None:
-                targets = battle.get_possible_showdown_targets(chosen_move, mon)
-                # Prefer targeting an opposing Pokémon (> 0) if available
-                foe_targets = [t for t in targets if t > 0]
-                target = foe_targets[0] if foe_targets else (targets[0] if targets else 0)
+                target = self._pick_best_target(battle, chosen_move, mon)
                 orders[slot_idx] = self.create_order(chosen_move, move_target=target)
-
         if orders[0] is None or orders[1] is None:
             return self.choose_random_doubles_move(battle)
         return DoubleBattleOrder(orders[0], orders[1])

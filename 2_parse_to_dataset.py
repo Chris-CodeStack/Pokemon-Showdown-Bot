@@ -3,12 +3,16 @@ import glob
 import json
 from collections import Counter
 import numpy as np
+from poke_env.data import GenData
 
 RAW_DIR = "data/raw_replays"
 OUTPUT_FILE = "data/processed_dataset.npz"
 VOCAB_FILE = "data/vocab.json"
 TOP_K_MOVES = 50
 TOP_K_MONS = 30
+
+GEN_DATA = GenData.from_gen(9)
+
 
 def clean_mon_name(raw_str):
     """Extracts base Pokémon name, stripping level, gender, and nicknames."""
@@ -17,9 +21,11 @@ def clean_mon_name(raw_str):
         name = name.split(":")[-1].strip()
     return name
 
+
 def normalize_key(name):
     """Normalizes move/Pokémon names for reliable matching with poke-env."""
     return "".join(ch.lower() for ch in name if ch.isalnum())
+
 
 def parse_hp(hp_str):
     """Converts Showdown HP string (e.g. '75/100', '0 fnt') to a float fraction."""
@@ -31,12 +37,52 @@ def parse_hp(hp_str):
     except Exception:
         return 1.0
 
+
 def encode_species_one_hot(mon_name, mon_to_id):
     """Returns a (TOP_K_MONS + 1) one-hot vector; last index is 'Other/None'."""
     vec = [0.0] * (len(mon_to_id) + 1)
     idx = mon_to_id.get(normalize_key(mon_name), len(mon_to_id))
     vec[idx] = 1.0
     return vec
+
+
+def get_species_types(species_name):
+    """Looks up a Pokémon's Gen 9 types (uppercase) from poke-env GenData."""
+    key = normalize_key(species_name)
+    entry = GEN_DATA.pokedex.get(key)
+    if not entry:
+        return []
+    return [t.upper() for t in entry.get("types", [])]
+
+
+def best_stab_multiplier(attacker_species, defender_species):
+    """Returns the highest STAB type multiplier of attacker against defender, normalized by 4.0."""
+    atk_types = get_species_types(attacker_species)
+    def_types = get_species_types(defender_species)
+    if not atk_types or not def_types:
+        return 1.0 / 4.0  # Neutral fallback for unknown/empty slots
+
+    best_mult = 0.0
+    for atk_t in atk_types:
+        chart_row = GEN_DATA.type_chart.get(atk_t, {})
+        mult = 1.0
+        for def_t in def_types:
+            mult *= chart_row.get(def_t, 1.0)
+        if mult > best_mult:
+            best_mult = mult
+
+    return min(best_mult, 4.0) / 4.0
+
+
+def encode_type_matchups(actor_species, opp_left_species, opp_right_species):
+    """4 matchup features: [actor->oppL, actor->oppR, oppL->actor, oppR->actor]."""
+    return [
+        best_stab_multiplier(actor_species, opp_left_species),
+        best_stab_multiplier(actor_species, opp_right_species),
+        best_stab_multiplier(opp_left_species, actor_species),
+        best_stab_multiplier(opp_right_species, actor_species),
+    ]
+
 
 def process_replays():
     replay_files = glob.glob(os.path.join(RAW_DIR, "*.json"))
@@ -162,9 +208,15 @@ def process_replays():
         # Base numeric features: 4 HPs + 1 turn + 2 alive fractions + 1 actor slot = 8 features
         feat = list(s["hps"]) + [s["turn"]] + list(s["alive"]) + [s["actor_is_left"]]
 
-        # Species one-hot features: 4 active slots * (TOP_K_MONS + 1)
+        # Species one-hot features: 4 active slots * (TOP_K_MONS + 1) = 124 features
         for mon in s["mons"]:
             feat.extend(encode_species_one_hot(mon, mon_to_id))
+
+        # Type-effectiveness matchup features: 4 features (Total = 136)
+        actor_mon = s["mons"][0] if s["actor_is_left"] == 1.0 else s["mons"][1]
+        opp_left_mon = s["mons"][2]
+        opp_right_mon = s["mons"][3]
+        feat.extend(encode_type_matchups(actor_mon, opp_left_mon, opp_right_mon))
 
         filtered_X.append(feat)
         filtered_y.append(move_to_id[s["move"]])
@@ -195,6 +247,7 @@ def process_replays():
     print(f"Species Vocabulary Size: {len(top_mons)} Pokémon (+1 Other)")
     print(f"Saved dataset to:        {OUTPUT_FILE}")
     print(f"Saved vocabularies to:   {VOCAB_FILE}")
+
 
 if __name__ == "__main__":
     process_replays()
